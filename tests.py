@@ -1,0 +1,1 @@
+"""Suite d'environ 10 tests, et comparaison Qwen 3.8 27B / grand modèle payant (étape 5)."""
