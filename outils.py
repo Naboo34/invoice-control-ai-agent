@@ -12,6 +12,8 @@ from smolagents import tool                     # le décorateur qui transforme 
 DOSSIER_FACTURES = (Path(__file__).parent / "data" / "factures").resolve()  # le SEUL dossier lisible, en chemin absolu
 FICHIER_FOURNISSEURS = Path(__file__).parent / "data" / "fournisseurs.csv"  # le fichier maître des fournisseurs
 JOURNAL_RECEPTION = Path(__file__).parent / "data" / "journal_reception.csv"  # date d'arrivée de chaque facture (simule l'ERP)
+TAUX_TVA_VALIDES = [20.0, 10.0, 5.5, 2.1]       # taux de TVA en vigueur en France
+TOLERANCE = 0.01                                # écart toléré (1 centime) pour absorber les arrondis
 
 # Les motifs de recherche : pour chaque champ, « l'étiquette, puis ce qu'on capture entre parenthèses »
 MOTIFS = {
@@ -222,6 +224,46 @@ def detecter_doublons(nom_fichier: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Outil 4 : verifier_montants
+# ---------------------------------------------------------------------------
+
+@tool
+def verifier_montants(nom_fichier: str) -> dict:
+    """Contrôle les montants d'une facture : taux de TVA autorisé, TVA = HT x taux, et TTC = HT + TVA.
+    Une erreur de montant impose de demander une facture rectificative au fournisseur.
+
+    Args:
+        nom_fichier: nom du fichier PDF de la facture, sans chemin (exemple : "FAC-07.pdf").
+    """
+    facture = lire_facture_pdf(nom_fichier)                  # l'outil lit lui-même la facture : aucun montant recopié par le modèle
+    if "erreur" in facture:                                  # fichier refusé, introuvable ou illisible
+        return facture
+
+    manquants = [c for c in CHAMPS_MONTANTS if facture[c] is None]  # les montants introuvables dans le PDF
+    if manquants:                                            # sans tous les montants, aucun calcul n'est fiable
+        return {"anomalies": [f"Montants introuvables sur la facture : {', '.join(manquants)}."],
+                "rectification_requise": False,
+                "validation_humaine": True}                  # un humain doit regarder le PDF
+
+    ht, taux = facture["total_ht"], facture["taux_tva"]      # les valeurs exactes lues dans le PDF
+    tva, ttc = facture["tva"], facture["total_ttc"]
+    anomalies = []                                           # la liste des problèmes trouvés
+
+    if taux not in TAUX_TVA_VALIDES:                         # contrôle 1 : le taux existe-t-il ?
+        anomalies.append(f"Taux de TVA invalide : {taux} % (autorisés : 20, 10, 5,5 ou 2,1 %).")
+    if abs(ht * taux / 100 - tva) > TOLERANCE:               # contrôle 2 : TVA = HT x taux ? (abs = écart sans le signe)
+        anomalies.append(f"TVA incorrecte : {tva:.2f} € au lieu de {ht * taux / 100:.2f} €.")
+    if abs(ht + tva - ttc) > TOLERANCE:                      # contrôle 3 : TTC = HT + TVA ?
+        anomalies.append(f"Total TTC incohérent : {ttc:.2f} € au lieu de {ht + tva:.2f} €.")
+
+    return {                                                 # le strict nécessaire
+        "anomalies": anomalies,
+        "rectification_requise": len(anomalies) > 0,         # une erreur de montant : on demande une facture rectificative
+        "validation_humaine": False,                         # les montants sont lisibles : pas besoin d'un humain pour ce contrôle
+    }
+
+
 if __name__ == "__main__":                       # vrai seulement si on lance ce fichier directement
     for numero in range(1, 12):                  # de 1 à 11
         print(lire_facture_pdf(f"FAC-{numero:02d}.pdf"))  # :02d = sur 2 chiffres (01, 02...)
@@ -236,3 +278,7 @@ if __name__ == "__main__":                       # vrai seulement si on lance ce
     for numero in range(1, 12):                  # test de detecter_doublons sur les 11 factures
         nom = f"FAC-{numero:02d}.pdf"            # le nom du fichier
         print(nom, "->", detecter_doublons(nom))
+    print()
+    for numero in range(1, 12):                  # test de verifier_montants sur les 11 factures
+        nom = f"FAC-{numero:02d}.pdf"            # le nom du fichier
+        print(nom, "->", verifier_montants(nom))
