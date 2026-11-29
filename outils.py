@@ -3,6 +3,7 @@ lire_facture_pdf, verifier_iban, detecter_doublons, verifier_montants, verifier_
 
 import csv                                      # module standard pour lire les fichiers CSV
 import re                                       # module standard des expressions régulières (motifs de recherche dans un texte)
+from datetime import datetime                   # module standard pour manipuler des dates et des heures
 from pathlib import Path                        # module standard pour construire des chemins de fichiers
 
 from pypdf import PdfReader                     # lit le texte d'un fichier PDF
@@ -10,6 +11,7 @@ from smolagents import tool                     # le décorateur qui transforme 
 
 DOSSIER_FACTURES = (Path(__file__).parent / "data" / "factures").resolve()  # le SEUL dossier lisible, en chemin absolu
 FICHIER_FOURNISSEURS = Path(__file__).parent / "data" / "fournisseurs.csv"  # le fichier maître des fournisseurs
+JOURNAL_RECEPTION = Path(__file__).parent / "data" / "journal_reception.csv"  # date d'arrivée de chaque facture (simule l'ERP)
 
 # Les motifs de recherche : pour chaque champ, « l'étiquette, puis ce qu'on capture entre parenthèses »
 MOTIFS = {
@@ -23,6 +25,7 @@ MOTIFS = {
     "total_ttc": r"Total TTC\s*:\s*([\d ]+,\d{2})\s*€",      # le montant après « Total TTC : »
 }
 CHAMPS_MONTANTS = ["total_ht", "taux_tva", "tva", "total_ttc"]  # les champs à convertir en nombres
+
 
 # ---------------------------------------------------------------------------
 # Outil 1 : lire_facture_pdf
@@ -109,14 +112,10 @@ def iban_reference(siren: str):
     return None                                              # SIREN absent du fichier maître
 
 
-@tool
-def verifier_iban(iban: str, siren: str) -> dict:
-    """Contrôle l'IBAN d'une facture : format, clé de contrôle, et comparaison avec le fichier maître des fournisseurs.
+def controler_iban(iban: str, siren: str) -> dict:
+    """Fonction interne : contrôle un IBAN (format, clé, comparaison avec le fichier maître).
     Ne corrige jamais un IBAN : toute anomalie impose une validation humaine.
-
-    Args:
-        iban: l'IBAN lu sur la facture (avec ou sans espaces).
-        siren: le SIREN du fournisseur lu sur la facture (9 chiffres), qui sert à retrouver l'IBAN de référence.
+    iban : l'IBAN lu sur la facture (avec ou sans espaces) ; siren : le SIREN du fournisseur, pour retrouver l'IBAN de référence.
     """
     iban = normaliser_iban(iban or "")                       # « or "" » : un IBAN absent devient un texte vide
     anomalies = []                                           # la liste des problèmes trouvés
@@ -148,6 +147,81 @@ def verifier_iban(iban: str, siren: str) -> dict:
     }
 
 
+@tool
+def verifier_iban(nom_fichier: str) -> dict:
+    """Contrôle l'IBAN d'une facture : format, clé de contrôle, et comparaison avec le fichier maître des fournisseurs.
+    Ne corrige jamais un IBAN : toute anomalie impose une validation humaine.
+
+    Args:
+        nom_fichier: nom du fichier PDF de la facture, sans chemin (exemple : "FAC-05.pdf").
+    """
+    facture = lire_facture_pdf(nom_fichier)                  # l'outil lit lui-même la facture : le modèle ne recopie jamais l'IBAN
+    if "erreur" in facture:                                  # fichier refusé, introuvable ou illisible
+        return facture
+    return controler_iban(facture["iban"], facture["siren"]) # le contrôle porte sur les valeurs exactes du PDF
+
+
+# ---------------------------------------------------------------------------
+# Outil 3 : detecter_doublons
+# ---------------------------------------------------------------------------
+
+def dates_reception() -> dict:
+    """Fonction interne : lit le journal de réception et renvoie {nom du fichier: date et heure d'arrivée}."""
+    with open(JOURNAL_RECEPTION, encoding="utf-8", newline="") as f:  # ouvre le journal en lecture
+        return {ligne["fichier"]: datetime.strptime(ligne["date_reception"], "%Y-%m-%d %H:%M")  # texte -> vraie date
+                for ligne in csv.DictReader(f)}              # une entrée par facture reçue
+
+
+@tool
+def detecter_doublons(nom_fichier: str) -> dict:
+    """Cherche si une facture est le doublon d'une facture reçue AVANT elle (date du journal de réception).
+    Doublon certain : même fournisseur (SIREN) et même numéro de facture.
+    Doublon probable : même fournisseur, même montant TTC et même date, mais numéro différent.
+
+    Args:
+        nom_fichier: nom du fichier PDF de la facture à contrôler, sans chemin (exemple : "FAC-04.pdf").
+    """
+    chemin, erreur = trouver_facture(nom_fichier)            # même barrière de sécurité que lire_facture_pdf
+    if erreur:                                               # fichier refusé ou introuvable
+        return {"erreur": erreur}
+
+    facture = lire_facture_pdf(nom_fichier)                  # l'outil lit lui-même la facture : il ne dépend pas de valeurs recopiées par le modèle
+    if "erreur" in facture:                                  # PDF illisible
+        return facture
+    if facture["siren"] is None:                             # sans SIREN, impossible d'identifier le fournisseur
+        return {"nombre_doublons": None, "anomalies": ["SIREN absent : recherche de doublons impossible."],
+                "validation_humaine": True}
+
+    anomalies = []                                           # la liste des doublons trouvés
+    journal = dates_reception()                              # date d'arrivée de chaque facture
+    recue_le = journal.get(chemin.name)                      # date d'arrivée de CETTE facture (None si absente du journal)
+    if recue_le is None:                                     # une facture non enregistrée à l'arrivée est en soi une anomalie
+        anomalies.append("Facture absente du journal de réception : comparée par prudence à toutes les autres.")
+
+    for autre_pdf in sorted(DOSSIER_FACTURES.glob("*.pdf")): # chaque PDF du dossier, quel que soit son nom
+        if autre_pdf == chemin:                              # on ne compare pas la facture à elle-même
+            continue                                         # continue = passe directement au fichier suivant
+        autre_recue_le = journal.get(autre_pdf.name)         # date d'arrivée de l'autre facture
+        if recue_le and autre_recue_le and autre_recue_le >= recue_le:  # l'autre est arrivée APRÈS (ou en même temps) :
+            continue                                         # c'est elle qui sera signalée comme doublon, pas celle-ci
+        autre = lire_facture_pdf(autre_pdf.name)             # lit l'autre facture
+        if "erreur" in autre or autre["siren"] != facture["siren"]:  # illisible, ou autre fournisseur
+            continue                                         # pas un doublon possible
+
+        if facture["numero"] and autre["numero"] == facture["numero"]:   # même fournisseur + même numéro
+            anomalies.append(f"Doublon certain : même fournisseur et même numéro ({facture['numero']}) que {autre_pdf.name}, reçue avant.")
+        elif (facture["total_ttc"] is not None and autre["total_ttc"] == facture["total_ttc"]
+              and autre["date"] == facture["date"]):         # même fournisseur + même TTC + même date
+            anomalies.append(f"Doublon probable : même fournisseur, même montant TTC et même date que {autre_pdf.name} (reçue avant), "
+                             f"mais numéro différent.")
+
+    return {                                                 # le strict nécessaire
+        "nombre_doublons": sum(a.startswith("Doublon") for a in anomalies),  # compte seulement les lignes « Doublon... »
+        "anomalies": anomalies,
+        "validation_humaine": len(anomalies) > 0,            # True dès qu'un doublon est trouvé
+    }
+
+
 if __name__ == "__main__":                       # vrai seulement si on lance ce fichier directement
     for numero in range(1, 12):                  # de 1 à 11
         print(lire_facture_pdf(f"FAC-{numero:02d}.pdf"))  # :02d = sur 2 chiffres (01, 02...)
@@ -156,5 +230,9 @@ if __name__ == "__main__":                       # vrai seulement si on lance ce
         print(essai, "->", lire_facture_pdf(essai))
     print()
     for numero in range(1, 12):                  # test de verifier_iban sur les 11 factures
-        facture = lire_facture_pdf(f"FAC-{numero:02d}.pdf")  # on lit d'abord la facture...
-        print(facture["fichier"], "->", verifier_iban(facture["iban"], facture["siren"]))  # ... puis on contrôle son IBAN
+        nom = f"FAC-{numero:02d}.pdf"            # le nom du fichier
+        print(nom, "->", verifier_iban(nom))     # l'outil lit lui-même la facture, puis contrôle son IBAN
+    print()
+    for numero in range(1, 12):                  # test de detecter_doublons sur les 11 factures
+        nom = f"FAC-{numero:02d}.pdf"            # le nom du fichier
+        print(nom, "->", detecter_doublons(nom))
