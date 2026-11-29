@@ -3,6 +3,7 @@ lire_facture_pdf, verifier_iban, detecter_doublons, verifier_montants, verifier_
 
 import csv                                      # module standard pour lire les fichiers CSV
 import re                                       # module standard des expressions régulières (motifs de recherche dans un texte)
+import unicodedata                              # module standard pour manipuler les caractères (ici : retirer les accents)
 from datetime import datetime                   # module standard pour manipuler des dates et des heures
 from pathlib import Path                        # module standard pour construire des chemins de fichiers
 
@@ -12,6 +13,7 @@ from smolagents import tool                     # le décorateur qui transforme 
 DOSSIER_FACTURES = (Path(__file__).parent / "data" / "factures").resolve()  # le SEUL dossier lisible, en chemin absolu
 FICHIER_FOURNISSEURS = Path(__file__).parent / "data" / "fournisseurs.csv"  # le fichier maître des fournisseurs
 JOURNAL_RECEPTION = Path(__file__).parent / "data" / "journal_reception.csv"  # date d'arrivée de chaque facture (simule l'ERP)
+REGISTRE_ENTREPRISES = Path(__file__).parent / "data" / "registre_entreprises.csv"  # registre officiel simulé (type Sirene)
 TAUX_TVA_VALIDES = [20.0, 10.0, 5.5, 2.1]       # taux de TVA en vigueur en France
 TOLERANCE = 0.01                                # écart toléré (1 centime) pour absorber les arrondis
 
@@ -264,6 +266,80 @@ def verifier_montants(nom_fichier: str) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Outil 5 : verifier_registre
+# ---------------------------------------------------------------------------
+
+def cle_siren_valide(siren: str) -> bool:
+    """Fonction interne : contrôle la clé d'un SIREN (algorithme de Luhn)."""
+    total = 0                                                # somme selon l'algorithme de Luhn
+    for position, chiffre in enumerate(reversed(siren)):     # on parcourt les chiffres en partant de la droite
+        n = int(chiffre)                                     # le chiffre en nombre
+        if position % 2 == 1:                                # un chiffre sur deux est doublé
+            n = n * 2
+            if n > 9:                                        # si le double dépasse 9, on retire 9
+                n = n - 9
+        total += n                                           # on cumule
+    return total % 10 == 0                                   # valide si le total est un multiple de 10
+
+
+def normaliser_nom(nom: str) -> str:
+    """Fonction interne : met un nom sous une forme comparable ('Société  Ardanne' -> 'SOCIETE ARDANNE')."""
+    sans_accents = unicodedata.normalize("NFKD", nom).encode("ascii", "ignore").decode()  # retire les accents
+    return " ".join(sans_accents.upper().split())            # majuscules, et un seul espace entre les mots
+
+
+def chercher_au_registre(siren: str):
+    """Fonction interne : renvoie la fiche du registre pour ce SIREN, ou None s'il n'y figure pas."""
+    with open(REGISTRE_ENTREPRISES, encoding="utf-8", newline="") as f:  # ouvre le registre en lecture
+        for ligne in csv.DictReader(f):                      # chaque ligne devient un dictionnaire
+            if ligne["siren"] == siren:                      # recherche par SIREN, l'identifiant officiel
+                return ligne
+    return None                                              # SIREN inconnu du registre
+
+
+@tool
+def verifier_registre(nom_fichier: str) -> dict:
+    """Vérifie le fournisseur d'une facture dans le registre officiel des entreprises :
+    clé du SIREN, présence au registre, entreprise active ou cessée, et cohérence du nom avec le nom officiel.
+
+    Args:
+        nom_fichier: nom du fichier PDF de la facture, sans chemin (exemple : "FAC-09.pdf").
+    """
+    facture = lire_facture_pdf(nom_fichier)                  # l'outil lit lui-même la facture
+    if "erreur" in facture:                                  # fichier refusé, introuvable ou illisible
+        return facture
+
+    siren = facture["siren"]                                 # l'identifiant du fournisseur lu dans le PDF
+    if siren is None:                                        # sans SIREN, aucune vérification possible
+        return {"present_au_registre": None, "etat": None,  # None = vérification impossible
+                "anomalies": ["SIREN absent de la facture : fournisseur impossible à vérifier."],
+                "validation_humaine": True}
+    if not cle_siren_valide(siren):                          # un SIREN à clé fausse : erreur de saisie ou faux numéro
+        return {"present_au_registre": None, "etat": None,
+                "anomalies": [f"SIREN {siren} invalide (clé de contrôle fausse)."], "validation_humaine": True}
+
+    fiche = chercher_au_registre(siren)                      # la fiche officielle de l'entreprise
+    if fiche is None:                                        # l'entreprise n'existe pas au registre
+        return {"present_au_registre": False, "etat": None,  # False = cherché, mais pas trouvé
+                "anomalies": [f"SIREN {siren} absent du registre des entreprises : fournisseur inconnu."],
+                "validation_humaine": True}
+
+    anomalies = []                                           # la liste des problèmes trouvés
+    if fiche["etat"] != "Actif":                             # entreprise cessée (radiée)
+        anomalies.append(f"Entreprise cessée au registre depuis le {fiche['date_cessation']} : "
+                         f"elle ne devrait plus facturer.")
+    if normaliser_nom(facture["fournisseur"] or "") != normaliser_nom(fiche["denomination"]):  # nom lu ≠ nom officiel
+        anomalies.append("Le nom du fournisseur sur la facture ne correspond pas au nom officiel associé à ce SIREN.")
+
+    return {                                                 # le strict nécessaire
+        "present_au_registre": True,
+        "etat": fiche["etat"],                               # "Actif" ou "Cessé"
+        "anomalies": anomalies,
+        "validation_humaine": len(anomalies) > 0,            # True dès qu'il y a au moins une anomalie
+    }
+
+
 if __name__ == "__main__":                       # vrai seulement si on lance ce fichier directement
     for numero in range(1, 12):                  # de 1 à 11
         print(lire_facture_pdf(f"FAC-{numero:02d}.pdf"))  # :02d = sur 2 chiffres (01, 02...)
@@ -282,3 +358,7 @@ if __name__ == "__main__":                       # vrai seulement si on lance ce
     for numero in range(1, 12):                  # test de verifier_montants sur les 11 factures
         nom = f"FAC-{numero:02d}.pdf"            # le nom du fichier
         print(nom, "->", verifier_montants(nom))
+    print()
+    for numero in range(1, 12):                  # test de verifier_registre sur les 11 factures
+        nom = f"FAC-{numero:02d}.pdf"            # le nom du fichier
+        print(nom, "->", verifier_registre(nom))
