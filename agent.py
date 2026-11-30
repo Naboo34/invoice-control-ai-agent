@@ -7,11 +7,12 @@ import csv                                      # module standard pour écrire l
 import json                                     # module standard pour convertir entre texte JSON et dictionnaire
 import re                                       # module standard des expressions régulières (motifs de recherche dans un texte)
 import sys                                      # module standard : ici, pour lire les arguments de la ligne de commande
+import time                                     # module standard pour faire des pauses
 from datetime import datetime                   # module standard pour horodater chaque décision
 from pathlib import Path                        # module standard pour construire des chemins de fichiers
 
 from dotenv import load_dotenv                  # outil qui lit le fichier .env
-from litellm import completion                  # le connecteur multi-fournisseurs (installé avec smolagents)
+from litellm import completion, RateLimitError  # le connecteur multi-fournisseurs, et l'erreur « limite de débit atteinte »
 
 from outils import (DOSSIER_FACTURES, lire_facture_pdf, verifier_iban,   # nos outils, importés depuis outils.py
                     detecter_doublons, verifier_montants, verifier_registre)
@@ -23,6 +24,8 @@ CHOIX_HUMAINS = {"a": "AUTORISÉ", "r": "REJETÉ", "p": "PIÈCES DEMANDÉES"}  #
 DOSSIER_FICHES = DOSSIER_SORTIES / "fiches"     # une fiche Markdown par facture
 MODELE = "groq/qwen/qwen3.8-27b"                # "groq/" = fournisseur, puis le nom du modèle
 GRAVITE = {"PAYER": 0, "RECTIFIER": 1, "VALIDATION HUMAINE": 2}  # ordre de prudence des décisions
+ESSAIS_MAX = 5                                  # nombre maximal d'essais quand Groq signale sa limite de débit
+ATTENTE = 15                                    # attente de base en secondes : 15 s, puis 30 s, 45 s, 60 s
 
 load_dotenv()                                   # charge GROQ_API_KEY depuis .env dans l'environnement
 
@@ -141,16 +144,24 @@ def preparer_messages(facture: dict, controles: dict, decision: str, motifs: lis
 
 
 def appeler_modele(messages: list) -> str:
-    """Envoie la conversation au modèle et renvoie le texte de sa réponse."""
-    reponse = completion(
-        model=MODELE,                           # le modèle retenu pour le projet
-        messages=messages,                      # la conversation préparée
-        temperature=0.2,                        # peu de hasard : un comportement plus stable
-        max_tokens=2000,                        # longueur maximale de la réponse
-        num_retries=3,                          # réessaie automatiquement en cas de limite de débit de Groq
-        timeout=120,                            # abandonne après 120 s
-    )
-    return str(reponse.choices[0].message.content)  # le texte de la réponse
+    """Envoie la conversation au modèle et renvoie le texte de sa réponse.
+    Si Groq signale sa limite de débit, attend de plus en plus longtemps avant de réessayer."""
+    for essai in range(1, ESSAIS_MAX + 1):      # essai n° 1, 2, 3, 4, 5
+        try:                                    # on tente l'appel...
+            reponse = completion(
+                model=MODELE,                   # le modèle retenu pour le projet
+                messages=messages,              # la conversation préparée
+                temperature=0.2,                # peu de hasard : un comportement plus stable
+                max_tokens=2000,                # longueur maximale de la réponse
+                timeout=120,                    # abandonne après 120 s
+            )
+            return str(reponse.choices[0].message.content)  # le texte de la réponse
+        except RateLimitError:                  # ... et si Groq répond « limite de débit atteinte »
+            if essai == ESSAIS_MAX:             # dernier essai raté : on abandonne
+                raise                           # raise = on laisse remonter l'erreur (le mode dégradé prendra le relais)
+            attente = ATTENTE * essai           # 15 s, puis 30 s, 45 s, 60 s
+            print(f"  (limite de débit de Groq atteinte : nouvel essai dans {attente} s)")
+            time.sleep(attente)                 # pause, le temps que la minute de Groq se libère
 
 
 def lire_json(texte: str):
