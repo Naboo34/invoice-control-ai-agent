@@ -312,6 +312,7 @@ def main() -> None:
         if fiche:                                               # 6. la réflexion, seulement si une fiche V1 existe
             retours_v1 = verifier_fiche(fiche, decision_finale, motifs)       # 6a. le retour externe : contrôles en code de la V1
             critique, fiche_v2, erreur_v2 = relire_fiche(facture, controles, decision, motifs, fiche, retours_v1)  # 6b. relecture
+            relecture_fiche = critique                          # ce que la fiche V2 affichera dans sa section « Relecture »
             if fiche_v2:                                        # la relecture a produit une V2
                 fiche = fiche_v2                                # la V2 remplace la V1
                 decision_finale, alerte_v2 = appliquer_garde_fou(decision, fiche)  # 6c. le garde-fou s'applique aussi à la V2
@@ -322,7 +323,8 @@ def main() -> None:
                                               f"V2 : {alerte_v2}" if alerte_v2 else ""] if m)  # ... et on ajoute celles de la V2
             else:                                               # relecture impossible : la V1 reste la fiche de référence
                 alerte = " ".join(m for m in [alerte, f"{erreur_v2} La V1 est conservée."] if m)
-            chemin = enregistrer_fiche(facture, fiche, decision_finale, motifs, alerte, "V2", critique)  # 6e. la fiche V2
+                relecture_fiche = ["Relecture non effectuée : cette V2 reprend la V1 sans correction (voir l'alerte ci-dessous)."]
+            chemin = enregistrer_fiche(facture, fiche, decision_finale, motifs, alerte, "V2", relecture_fiche)  # 6e. la fiche V2
 
         print(f"\n{nom_fichier} : {decision_finale}   (fiche : {chemin.name})")  # affiche la décision finale
         print(f"  {fiche['resume'] if fiche else ' | '.join(motifs) or 'Aucune anomalie.'}")  # le résumé, ou les motifs bruts
