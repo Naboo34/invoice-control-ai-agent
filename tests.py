@@ -186,3 +186,20 @@ def test_10_controles_de_la_fiche():
     retours = " ".join(agent.verifier_fiche(fiche, "VALIDATION HUMAINE", ["IBAN différent du fichier maître."]))
     assert "tentative" in retours               # le mot affirmatif est signalé
     assert "IBAN" in retours                    # l'IBAN recopié est signalé
+
+
+def test_11_redacteur_indisponible(monkeypatch, tmp_path):
+    """Si le modèle rédacteur est injoignable, une facture à payer passe en validation humaine (aucun second regard)."""
+    rediriger_sorties(monkeypatch, tmp_path)
+    def modele_injoignable(messages):
+        raise RuntimeError("connexion impossible")  # simule une coupure réseau
+    monkeypatch.setattr(agent, "appeler_modele", modele_injoignable)
+    espion = VerificateurEspion()               # pour constater que le vérificateur n'est pas appelé
+    monkeypatch.setattr(agent, "creer_verificateur", lambda: espion)
+    monkeypatch.setattr(sys, "argv", ["agent.py", "FAC-01.pdf"])  # FAC-01 : une facture conforme, normalement PAYER
+    agent.main()
+    ligne = lire_journal(tmp_path)[0]
+    assert ligne["decision_systeme"] == "PAYER"            # le code, seul, aurait payé...
+    assert ligne["decision_finale"] == "VALIDATION HUMAINE"  # ... mais sans fiche ni vérification, on bloque
+    assert "Rédaction et revue indépendante impossibles" in ligne["alerte"]
+    assert espion.taches == []                  # aucune vérification n'a pu avoir lieu

@@ -480,6 +480,9 @@ def main() -> None:
                     if decision_finale == "PAYER":              # le réviseur n'est pas d'accord : on ne paie pas sans un humain
                         decision_finale = "VALIDATION HUMAINE"
                         alerte += " Écarts non corrigés : facture passée en validation humaine."
+        elif decision_finale == "PAYER":                # aucune fiche (modèle indisponible) : ni relecture ni vérification
+            decision_finale = "VALIDATION HUMAINE"      # sécurité par défaut : pas de paiement sans second regard
+            alerte += " Rédaction et revue indépendante impossibles : facture passée en validation humaine."
 
         print(f"\n{nom_fichier} : {decision_finale}   (fiche : {chemin.name})")  # affiche la décision finale
         print(f"  {fiche['resume'] if fiche else ' | '.join(motifs) or 'Aucune anomalie.'}")  # le résumé, ou les motifs bruts
